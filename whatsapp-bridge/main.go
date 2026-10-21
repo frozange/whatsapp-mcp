@@ -1463,6 +1463,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	// for outbound we keep the pre-resolution form so the chat stays unified
 	// under @s.whatsapp.net (matches what list_chats / list_messages expect).
 	storageJID := settingsLookupJID
+	if err := allowSend(messageStore, storageJID.String()); err != nil {
+		return false, err.Error()
+	}
 
 	recipientJID, err := resolveRecipientJID(client, recipient)
 	if err != nil {
@@ -2630,6 +2633,10 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 			}
 			senderJID = chatJID
 		}
+		if err := allowSend(messageStore, chatJID.String()); err != nil {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
 		msg := client.BuildReaction(chatJID, senderJID, req.MessageID, *req.Emoji)
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
@@ -2707,78 +2714,7 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 
 	// Handler for sending typing indicator
 	mux.HandleFunc("/api/typing", auth(func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Parse the request body
-		var req struct {
-			Recipient string `json:"recipient"`
-			IsTyping  bool   `json:"is_typing"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
-			return
-		}
-
-		// Validate request
-		if req.Recipient == "" {
-			http.Error(w, "Recipient is required", http.StatusBadRequest)
-			return
-		}
-
-		// Create JID for recipient
-		var recipientJID types.JID
-		var err error
-
-		// Check if recipient is a JID
-		if strings.Contains(req.Recipient, "@") {
-			recipientJID, err = types.ParseJID(req.Recipient)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]interface{}{
-					"success": false,
-					"message": fmt.Sprintf("Error parsing JID: %v", err),
-				})
-				return
-			}
-		} else {
-			// Create JID from phone number
-			recipientJID = types.JID{
-				User:   req.Recipient,
-				Server: "s.whatsapp.net",
-			}
-		}
-
-		// Determine the chat presence state
-		var state types.ChatPresence
-		if req.IsTyping {
-			state = types.ChatPresenceComposing
-		} else {
-			state = types.ChatPresencePaused
-		}
-
-		// Send the chat presence update
-		err = client.SendChatPresence(context.Background(), recipientJID, state, types.ChatPresenceMediaText)
-
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
-
-		// Send response
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"success": false,
-				"message": fmt.Sprintf("Failed to send typing indicator: %v", err),
-			})
-		} else {
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"success": true,
-				"message": fmt.Sprintf("Typing indicator set to %v", req.IsTyping),
-			})
-		}
+		http.Error(w, "typing indicators are disabled by the send guard", http.StatusForbidden)
 	}))
 
 	return mux
@@ -2868,6 +2804,15 @@ func renderPairingQRCodes(qrChan <-chan whatsmeow.QRChannelItem, w io.Writer, re
 func main() {
 	flag.Parse()
 
+	if err := acquireSingleInstance(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if err := checkNotHalted(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(3)
+	}
+
 	// Set up logger with DEBUG level for more detailed logging
 	logger := waLog.Stdout("Client", "DEBUG", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -2948,6 +2893,8 @@ func main() {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
 	}
+	// Reconnects go through guardedConnect only, never through whatsmeow's own loop.
+	client.EnableAutoReconnect = false
 
 	// Initialize message store
 	messageStore, err := NewMessageStore()
@@ -3103,7 +3050,7 @@ func main() {
 			logger.Infof("✓ Successfully connected to WhatsApp servers")
 
 		case *events.LoggedOut:
-			logger.Warnf("⚠️  Device logged out, please scan QR code to log in again")
+			haltBridge("device logged out by WhatsApp")
 
 		case *events.Disconnected:
 			logger.Warnf("⚠️  Disconnected from WhatsApp servers, will attempt reconnection...")
@@ -3115,12 +3062,7 @@ func main() {
 			}
 
 		case *events.ConnectFailure:
-			logger.Errorf("❌ Connection failure: %v", v.Reason)
-			// Signal reconnection needed
-			select {
-			case reconnectChan <- true:
-			default:
-			}
+			haltBridge(fmt.Sprintf("connection failure: %v", v.Reason))
 
 		case *events.StreamError:
 			logger.Errorf("❌ Stream error: %v", v.Code)
@@ -3131,21 +3073,13 @@ func main() {
 			}
 
 		case *events.StreamReplaced:
-			// Another WhatsApp Web session took our slot. whatsmeow treats this
-			// as a "permanent" disconnect and suppresses the Disconnected event,
-			// so we must handle it explicitly. Wait briefly to avoid ping-ponging
-			// with the other client, then reconnect.
-			logger.Warnf("⚠️  Stream replaced by another session — will reconnect after 30s")
-			go func() {
-				time.Sleep(30 * time.Second)
-				select {
-				case reconnectChan <- true:
-				default:
-				}
-			}()
+			haltBridge("stream replaced by another session")
+
+		case *events.TemporaryBan:
+			haltBridge(fmt.Sprintf("temporary ban: %v", v))
 
 		case *events.ClientOutdated:
-			logger.Errorf("❌ Client outdated - please update whatsmeow library")
+			haltBridge("client outdated, update whatsmeow")
 		}
 	})
 
@@ -3175,7 +3109,7 @@ func main() {
 				continue
 			}
 
-			connErr = client.Connect()
+			connErr = guardedConnect(client)
 			if connErr != nil {
 				logger.Errorf("Failed to connect (attempt %d): %v", attempt, connErr)
 				if attempt == maxRetries {
@@ -3212,7 +3146,7 @@ func main() {
 			}
 		} else {
 			// Already logged in, just connect
-			connErr = client.Connect()
+			connErr = guardedConnect(client)
 			if connErr != nil {
 				logger.Errorf("Failed to connect (attempt %d): %v", attempt, connErr)
 				if attempt == maxRetries {
@@ -3273,7 +3207,7 @@ connectionSuccess:
 
 				// Try to reconnect
 				if !client.IsConnected() {
-					err := client.Connect()
+					err := guardedConnect(client)
 					if err != nil {
 						logger.Errorf("❌ Reconnection failed: %v", err)
 						// Increase backoff for next attempt
@@ -3560,15 +3494,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
+				// Same extraction as live messages: a narrower copy here dropped
+				// media captions, and the upsert then overwrote a caption stored
+				// live with '' whenever the phone re-sent the message.
+				content := extractTextContent(msg.Message.Message)
 
 				// Extract media info - pass message timestamp + ID for unique filenames
 				var mediaType, filename, url string

@@ -1083,6 +1083,49 @@ func TestHandleHistorySync_LIDParticipant_ResolvedViaStore(t *testing.T) {
 	}
 }
 
+// TestHandleHistorySync_ImageCaptionStoredAsContent guards the history-sync
+// text extraction: a media caption must land in content exactly as it does on
+// the live path, otherwise a re-sync blanks a caption already stored.
+func TestHandleHistorySync_ImageCaptionStoredAsContent(t *testing.T) {
+	chatJID := phonePN.String()
+	client := newTestClientWithSelf(&mockLIDStore{}, selfPhone)
+	ms := newTestMessageStore(t)
+
+	historySync := &events.HistorySync{
+		Data: &waProto.HistorySync{
+			SyncType: waProto.HistorySync_RECENT.Enum(),
+			Conversations: []*waProto.Conversation{{
+				ID: proto.String(chatJID),
+				Messages: []*waProto.HistorySyncMsg{{
+					Message: &waProto.WebMessageInfo{
+						Key: &waCommon.MessageKey{
+							ID:     proto.String("hist-img-001"),
+							FromMe: proto.Bool(false),
+						},
+						MessageTimestamp: proto.Uint64(uint64(time.Now().Unix())),
+						Message: &waProto.Message{
+							ImageMessage: &waProto.ImageMessage{
+								Caption:  proto.String("slide caption"),
+								Mimetype: proto.String("image/jpeg"),
+							},
+						},
+					},
+				}},
+			}},
+		},
+	}
+
+	handleHistorySync(client, ms, historySync, testLogger())
+
+	var content string
+	if err := ms.db.QueryRow(`SELECT content FROM messages WHERE id = 'hist-img-001'`).Scan(&content); err != nil {
+		t.Fatalf("history image not stored: %v", err)
+	}
+	if content != "slide caption" {
+		t.Errorf("history-sync image content = %q, want the caption", content)
+	}
+}
+
 func TestMigrateLegacyLIDChatsToPhoneJIDs_MigratesAndIsIdempotent(t *testing.T) {
 	ms := newTestMessageStore(t)
 	logger := testLogger()
