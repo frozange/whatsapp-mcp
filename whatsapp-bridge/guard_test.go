@@ -175,3 +175,24 @@ func TestSendIntervalAndDailyCap(t *testing.T) {
 		t.Fatal("send past the daily cap was allowed")
 	}
 }
+
+func TestConnectHistoryIsAppendedWithReasonAndOutcome(t *testing.T) {
+	guardSandbox(t)
+	recordHistory("startup attempt 1/3", "ok")
+	recordHistory("reconnect after keepalive timeout", "error: boom")
+	data, err := os.ReadFile(guardHistoryLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 history lines, got %d: %q", len(lines), data)
+	}
+	f := strings.Split(lines[1], "\t")
+	if len(f) != 3 || f[1] != "reconnect after keepalive timeout" || f[2] != "error: boom" {
+		t.Fatalf("bad history line %q", lines[1])
+	}
+	if _, err := time.Parse(time.RFC3339, f[0]); err != nil {
+		t.Fatalf("history line is not dated: %q", lines[1])
+	}
+}

@@ -3070,7 +3070,7 @@ func main() {
 	}
 
 	// Channel to signal reconnection needs
-	reconnectChan := make(chan bool, 1)
+	reconnectChan := make(chan string, 1)
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
@@ -3169,9 +3169,10 @@ func main() {
 
 		case *events.Disconnected:
 			logger.Warnf("⚠️  Disconnected from WhatsApp servers, will attempt reconnection...")
+			recordHistory("event Disconnected", "reconnect requested")
 			// Signal reconnection needed
 			select {
-			case reconnectChan <- true:
+			case reconnectChan <- "reconnect after Disconnected":
 			default:
 				// Channel already has a reconnect signal
 			}
@@ -3181,11 +3182,31 @@ func main() {
 
 		case *events.StreamError:
 			logger.Errorf("❌ Stream error: %v", v.Code)
+			recordHistory("event StreamError "+v.Code, "reconnect requested")
 			// Signal reconnection needed
 			select {
-			case reconnectChan <- true:
+			case reconnectChan <- "reconnect after StreamError " + v.Code:
 			default:
 			}
+
+		case *events.KeepAliveTimeout:
+			// whatsmeow only forces a reconnect on dead keepalives when its own
+			// auto-reconnect is on, which the guard disables. Without this the
+			// socket can die silently and the bridge stays offline for good.
+			logger.Warnf("Keepalive timeout: %d errors, last success %s", v.ErrorCount, v.LastSuccess.Format(time.RFC3339))
+			if time.Since(v.LastSuccess) > keepAliveDeadAfter {
+				recordHistory(fmt.Sprintf("keepalive dead since %s", v.LastSuccess.Format(time.RFC3339)), "forcing reconnect")
+				go func() {
+					client.Disconnect()
+					select {
+					case reconnectChan <- "reconnect after keepalive timeout":
+					default:
+					}
+				}()
+			}
+
+		case *events.KeepAliveRestored:
+			logger.Infof("Keepalive restored")
 
 		case *events.StreamReplaced:
 			haltBridge("stream replaced by another session")
@@ -3224,7 +3245,7 @@ func main() {
 				continue
 			}
 
-			connErr = guardedConnect(client)
+			connErr = guardedConnect(client, fmt.Sprintf("startup attempt %d/%d", attempt, maxRetries))
 			if connErr != nil {
 				logger.Errorf("Failed to connect (attempt %d): %v", attempt, connErr)
 				if attempt == maxRetries {
@@ -3261,7 +3282,7 @@ func main() {
 			}
 		} else {
 			// Already logged in, just connect
-			connErr = guardedConnect(client)
+			connErr = guardedConnect(client, fmt.Sprintf("startup attempt %d/%d", attempt, maxRetries))
 			if connErr != nil {
 				logger.Errorf("Failed to connect (attempt %d): %v", attempt, connErr)
 				if attempt == maxRetries {
@@ -3307,6 +3328,8 @@ connectionSuccess:
 
 	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
 
+	stopReconnect := make(chan struct{})
+
 	// Start reconnection handler goroutine
 	go func() {
 		reconnectBackoff := time.Second * 5
@@ -3314,15 +3337,15 @@ connectionSuccess:
 
 		for {
 			select {
-			case <-reconnectChan:
-				logger.Infof("🔄 Attempting to reconnect...")
+			case reason := <-reconnectChan:
+				logger.Infof("🔄 Attempting to reconnect (%s)...", reason)
 
 				// Wait before reconnecting
 				time.Sleep(reconnectBackoff)
 
 				// Try to reconnect
 				if !client.IsConnected() {
-					err := guardedConnect(client)
+					err := guardedConnect(client, reason)
 					if err != nil {
 						logger.Errorf("❌ Reconnection failed: %v", err)
 						// Increase backoff for next attempt
@@ -3332,7 +3355,7 @@ connectionSuccess:
 						}
 						// Signal another reconnection attempt
 						select {
-						case reconnectChan <- true:
+						case reconnectChan <- "retry after failed reconnect":
 						default:
 						}
 					} else {
@@ -3345,14 +3368,19 @@ connectionSuccess:
 					reconnectBackoff = time.Second * 5
 				}
 
-			case <-exitChan:
+			case <-stopReconnect:
 				return
 			}
 		}
 	}()
 
-	// Wait for termination signal
-	<-exitChan
+	// Wait for termination signal. Only main reads exitChan: when the
+	// reconnect goroutine also read it, a single signal could be eaten there
+	// and leave main blocked forever.
+	sig := <-exitChan
+	close(stopReconnect)
+	recordHistory("exit on signal "+sig.String(), "disconnecting")
+	fmt.Fprintf(os.Stderr, "%s received %s, disconnecting\n", time.Now().Format(time.RFC3339), sig)
 
 	fmt.Println("Disconnecting...")
 	// Disconnect client

@@ -21,6 +21,7 @@ const (
 	guardLockAddr      = "127.0.0.1:18079"
 	guardHaltFile      = "store/HALTED"
 	guardConnectLog    = "store/connect-attempts.log"
+	guardHistoryLog    = "store/connect-history.log"
 	guardSendLog       = "store/send-attempts.log"
 	maxConnectsPerHour = 3
 	maxConnectsPerDay  = 10
@@ -171,17 +172,38 @@ func reserveConnect(now time.Time) (bool, time.Duration) {
 // guardSleep is swapped in tests.
 var guardSleep = time.Sleep
 
+// recordHistory appends one dated line to the permanent connect history.
+// The budget log keeps only 24h of bare timestamps; this one keeps the reason
+// and the outcome of every attempt so an incident can be read afterwards.
+func recordHistory(reason, outcome string) {
+	f, err := os.OpenFile(guardHistoryLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", guardHistoryLog, err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = fmt.Fprintf(f, "%s\t%s\t%s\n", time.Now().Format(time.RFC3339), reason, outcome)
+}
+
 // guardedConnect is the only allowed path to client.Connect(). Over budget it
-// sleeps, without any network call, until the budget frees a slot.
-func guardedConnect(client *whatsmeow.Client) error {
+// sleeps, without any network call, until the budget frees a slot. reason
+// names what asked for the connect and lands in the history log.
+func guardedConnect(client *whatsmeow.Client, reason string) error {
 	for {
 		ok, wait := reserveConnect(time.Now())
 		if ok {
-			return client.Connect()
+			err := client.Connect()
+			outcome := "ok"
+			if err != nil {
+				outcome = "error: " + err.Error()
+			}
+			recordHistory(reason, outcome)
+			return err
 		}
 		if wait <= 0 {
 			return fmt.Errorf("connect refused by guard")
 		}
+		recordHistory(reason, "budget exhausted, waiting "+wait.Round(time.Second).String())
 		fmt.Fprintf(os.Stderr, "connect budget exhausted (%d/hour, %d/day), waiting %s\n",
 			maxConnectsPerHour, maxConnectsPerDay, wait.Round(time.Second))
 		guardSleep(wait + time.Second)
@@ -224,3 +246,7 @@ func allowSendAt(store *MessageStore, chatJID string, now time.Time) error {
 	}
 	return nil
 }
+
+// keepAliveDeadAfter matches whatsmeow's KeepAliveMaxFailTime: past this the
+// socket is treated as dead and the bridge reconnects through the budget.
+const keepAliveDeadAfter = 3 * time.Minute
